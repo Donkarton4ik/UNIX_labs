@@ -1,10 +1,3 @@
-/* dirwatcher - демон: раз в check_interval секунд проверяет каталог (рекурсивно)
- * на модификации и пишет результат в syslog.
- * Сборка: gcc -o dirwatcher dirwatcher.c
- * Запуск: ./dirwatcher [конфиг]   (по умолчанию /etc/dirwatcher.conf)
- * Конфиг: directory = /путь
- *         interval  = 30
- * SIGHUP - перечитать конфиг, SIGTERM - записать в журнал и выйти. */
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -81,19 +74,14 @@ static int load_config(const char* config_path, char* watch_dir, int* check_inte
     return 0;
 }
 
-// Логирует всё, что изменено начиная с момента last_check_time. Возвращает -1, если dir_path недоступен
-static int scan_dir(const char* dir_path, time_t last_check_time, int* changes_count){
+// Логирует изменения файлов между двумя проверками. Папки нужны только для обхода.
+static int scan_dir(const char* dir_path, time_t since, time_t until, int* changes_count){
     struct dirent* entry; // указатель для чтения файлов и папок из потока каталога
     struct stat file_stat;
     char path[PATH_MAX];
     DIR* dir_stream;
 
-    if (stat(dir_path, &file_stat) < 0 || !(dir_stream = opendir(dir_path))) return -1;
-    // st_mtime - Modify время
-    if (file_stat.st_mtime >= last_check_time) { 
-        syslog(LOG_INFO, "changed: %s/ (files added/removed)", dir_path); 
-        (*changes_count)++;
-    }
+    if (!(dir_stream = opendir(dir_path))) return -1;
     
     // поэлементное чтение папки
     while ((entry = readdir(dir_stream))) {
@@ -105,8 +93,10 @@ static int scan_dir(const char* dir_path, time_t last_check_time, int* changes_c
         if (lstat(path, &file_stat) < 0) continue;
         // S_ISDIR проверяет, является ли найденный элемент директорией
         if (S_ISDIR(file_stat.st_mode)) {
-            if (scan_dir(path, last_check_time, changes_count) < 0) syslog(LOG_WARNING, "no access: %s", path);
-        } else if (file_stat.st_mtime >= last_check_time) {
+            if (scan_dir(path, since, until, changes_count) < 0) syslog(LOG_WARNING, "no access: %s", path);
+        } else if (S_ISREG(file_stat.st_mode) &&
+                   ((file_stat.st_mtime >= since && file_stat.st_mtime < until) ||
+                    (file_stat.st_ctime >= since && file_stat.st_ctime < until))) {
             syslog(LOG_INFO, "changed: %s", path);
             (*changes_count)++;
         }
@@ -171,10 +161,10 @@ int main(int argc, char **argv){
             } else syslog(LOG_ERR, "reload failed, keeping old settings");
         }
 
-        scan_started = time(NULL); 
+        scan_started = time(NULL);
         changes_count = 0;
         // папка удалена или пропали права (но данная проблема может решиться через некоторое время)
-        if (scan_dir(watch_dir, last_check, &changes_count) < 0) {
+        if (scan_dir(watch_dir, last_check, scan_started, &changes_count) < 0) {
             if (dir_accessible) log_error("cannot scan %s: %s", watch_dir, strerror(errno));
             dir_accessible = 0;
         } else {
