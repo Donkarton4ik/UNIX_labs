@@ -14,6 +14,41 @@
 static volatile sig_atomic_t got_sighup, got_sigterm;
 static int is_daemon;
 
+// Уже встреченные папки: опустевшая старая папка не считается новой.
+typedef struct Directory {
+    char path[PATH_MAX]; // текущий путь
+    ino_t inode; // inode
+    dev_t device; // идентификатор устройства, на котором находится папка
+    struct Directory *next; // указатель на следующую запомненную папку
+} Directory;
+
+//все запомненные директории
+static Directory *known_dirs;
+// флаг, разрешающий сообщения о новых пустых папках
+static int report_new_directories;
+
+// ф-ция определяет новая ли папка 
+static int remember_directory(const char *path, const struct stat *cheking_directory_stat){
+    Directory *dir;
+    for (dir = known_dirs; dir != NULL; dir = dir->next) {
+        // сравниваем путь проверяемой папки с запомненными (проверяем равеноствоа)
+        if (!strcmp(dir->path, path)) {
+            int is_new = dir->inode != cheking_directory_stat->st_ino || dir->device != cheking_directory_stat->st_dev;
+            dir->inode = cheking_directory_stat->st_ino;
+            dir->device = cheking_directory_stat->st_dev;
+            return is_new;
+        }
+    }
+    dir = malloc(sizeof *dir);
+    if (!dir) return -1;
+    strcpy(dir->path, path);
+    dir->inode = cheking_directory_stat->st_ino;
+    dir->device = cheking_directory_stat->st_dev;
+    dir->next = known_dirs;
+    known_dirs = dir;
+    return 1;
+}
+
 // Ошибка всегда попадает в syslog, а до fork ещё выводится в терминал
 static void log_error(const char* format, ...){
     va_list args;
@@ -41,14 +76,14 @@ static int load_config(const char* config_path, char* watch_dir, int* check_inte
     char raw_dir[PATH_MAX] = "";
     int parsed_interval = 0;
     FILE* config_file = fopen(config_path, "r");
-    DIR* dir_stream;
 
     if (!config_file) { 
         log_error("config %s: %s", config_path, strerror(errno)); 
         return -1;
     }
     while (fgets(line, sizeof line, config_file)) {
-        sscanf(line, " directory = %1023[^\n]", raw_dir);
+        if (sscanf(line, " directory = %1023[^\n]", raw_dir) == 1)
+            raw_dir[strcspn(raw_dir, "\r\n")] = '\0';
         sscanf(line, " interval = %d", &parsed_interval);
     }
 
@@ -58,37 +93,51 @@ static int load_config(const char* config_path, char* watch_dir, int* check_inte
         log_error("config: 'interval' is missing or invalid"); 
         return -1;
     }
-    // realpath - путь нужен абсолютный, т.к. дальше chdir("/")
-    if (!realpath(raw_dir, watch_dir)) { 
-        log_error("config: directory '%s': %s", raw_dir, strerror(errno)); 
+    if (!raw_dir[0]) {
+        log_error("config: 'directory' is missing");
         return -1;
     }
-
-    if (!(dir_stream = opendir(watch_dir))) { 
-        log_error("config: cannot open %s: %s", watch_dir, strerror(errno)); 
-        return -1; 
+    // Принимаем только абсолютный путь. Каталог может пока не существовать.
+    if (raw_dir[0] != '/') {
+        log_error("config: 'directory' must be an absolute path");
+        return -1;
     }
-
-    closedir(dir_stream);
+    int length = snprintf(watch_dir, PATH_MAX, "%s", raw_dir);
+    if (length >= PATH_MAX) {
+        log_error("config: directory path is too long");
+        return -1;
+    }
     *check_interval = parsed_interval;
     return 0;
 }
 
-// Логирует изменения файлов между двумя проверками. Папки нужны только для обхода.
+// Для папок логируется только первое обнаружение пустой папки.
 static int scan_dir(const char* dir_path, time_t since, time_t until, int* changes_count){
     struct dirent* entry; // указатель для чтения файлов и папок из потока каталога
     struct stat file_stat;
     char path[PATH_MAX];
     DIR* dir_stream;
+    struct stat dir_stat;
+    int empty = 1;
 
     if (!(dir_stream = opendir(dir_path))) return -1;
+    // dirfd получает файловый дескриптор папки, ранее открытой через opendir()
+    if (fstat(dirfd(dir_stream), &dir_stat) < 0) {
+        closedir(dir_stream);
+        return -1;
+    }
     
     // поэлементное чтение папки
     while ((entry = readdir(dir_stream))) {
         // пропускаем . и ..
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        empty = 0;
         // формируем полный путь, т.к. entry возвращает только имя файла
-        snprintf(path, sizeof path, "%s/%s", dir_path, entry->d_name);
+        if (snprintf(path, sizeof path, "%s/%s", dir_path, entry->d_name) >= (int)sizeof path) {
+            closedir(dir_stream);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
         // если файл исчез во время обхода
         if (lstat(path, &file_stat) < 0) continue;
         // S_ISDIR проверяет, является ли найденный элемент директорией
@@ -102,6 +151,12 @@ static int scan_dir(const char* dir_path, time_t since, time_t until, int* chang
         }
     }
     closedir(dir_stream);
+    int is_new = remember_directory(dir_path, &dir_stat);
+    if (is_new < 0) return -1;
+    if (is_new && empty && report_new_directories) {
+        syslog(LOG_INFO, "created empty directory: %s", dir_path);
+        (*changes_count)++;
+    }
     return 0;
 }
 
@@ -118,6 +173,13 @@ int main(int argc, char **argv){
         return EXIT_FAILURE;
     }
     if (load_config(config_path, watch_dir, &check_interval) < 0) return EXIT_FAILURE;
+
+    // Существующие папки запоминаем без сообщений об их создании.
+    changes_count = 0;
+    scan_started = time(NULL);
+    scan_dir(watch_dir, scan_started, scan_started, &changes_count);
+    // флаг, разрешающий сообщения о новых пустых папках
+    report_new_directories = 1;
 
     
     switch (fork()) {
@@ -171,7 +233,7 @@ int main(int argc, char **argv){
             // каталог снова доступен 
             if (!dir_accessible) syslog(LOG_NOTICE, "%s is available again", watch_dir);
             dir_accessible = 1;
-            if (!changes_count) syslog(LOG_INFO, "no changes");
+            //if (!changes_count) syslog(LOG_INFO, "no changes");
             last_check = scan_started;
         }
 
@@ -179,5 +241,11 @@ int main(int argc, char **argv){
     }
 
     syslog(LOG_INFO, "SIGTERM received, exiting");
+    while (known_dirs) {
+        Directory *next = known_dirs->next;
+        free(known_dirs);
+        known_dirs = next;
+    }
+    closelog();
     return EXIT_SUCCESS;
 }
