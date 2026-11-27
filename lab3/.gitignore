@@ -1,2 +1,4 @@
-dirwatcher
-testdir/
+/dirwatcher
+/dirwatcher_macos
+/testdir/
+/testdirdir/

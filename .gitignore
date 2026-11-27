@@ -7,6 +7,10 @@
 .Trashes
 .fseventsd
 
+# C build artifacts
+*.o
+*.dSYM/
+
 # LaTeX build artifacts
 *.aux
 *.log
@@ -37,4 +41,6 @@
 *.figlist
 *.makefile
 *.xdv
+
+# Microsoft Word temporary files
 ~$*.docx
